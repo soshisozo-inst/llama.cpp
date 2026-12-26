@@ -7,7 +7,15 @@ from pathlib import Path
 
 BASE_COMMIT = "eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d"
 GIB = 1024**3
-CTX, BATCH, UBATCH, THREADS = 4096, 256, 128, 8
+THREADS = 8
+# (n_ctx, n_batch, n_ubatch, tokens, variant, repeat for logits parity)
+PROFILES = {
+    "probe": (512, 64, 32, 0, "A", False),
+    "short": (512, 64, 32, 320, "A", False),
+    "medium": (2048, 64, 32, 2000, "A", False),
+    "long": (4096, 64, 32, 4000, "B", False),
+    "parity": (512, 64, 32, 320, "A", True),
+}
 HOT, SINK = 512, 4
 KS = (32, 64, 128, 256)
 P = C.c_void_p
@@ -334,23 +342,34 @@ def digest_logits(api,ctx,nv):
     if any(not math.isfinite(v) for v in vals):raise RuntimeError("non-finite logits")
     return hashlib.sha256(raw).hexdigest(),max(range(nv),key=vals.__getitem__),vals
 
+def atomic_json(path,data):
+    """Keep the last complete checkpoint readable if the supervisor kills the worker."""
+    tmp=path.with_suffix(path.suffix+".tmp")
+    with tmp.open("w",encoding="utf-8") as f:
+        json.dump(data,f,ensure_ascii=False,indent=2)
+        f.flush()
+    os.replace(tmp,path)
+
 def run_worker(folder,model_path,out,mode):
+    n_ctx,n_batch,n_ubatch,target,variant,parity=PROFILES[mode]
     api=API(folder)
     data={"base_commit":BASE_COMMIT,"llama_version":api.llama_version().decode(errors="replace"),
           "ggml_commit":api.ggml_commit().decode(errors="replace"),"devices":api.devices,
-          "config":dict(n_ctx=CTX,n_batch=BATCH,n_ubatch=UBATCH,threads=THREADS,flash_attention=False,
+          "config":dict(n_ctx=n_ctx,n_batch=n_batch,n_ubatch=n_ubatch,threads=THREADS,flash_attention=False,
                         kv="f16/f16",swa_full=False,load_mode="mmap",repack=False,ngl=0),
-          "mode":mode,"status":"INCOMPLETE","cases":[]}
-    def save(): (out/"observation.json").write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")
+          "kit_version":"0.2.1","mode":mode,"status":"INCOMPLETE","stage":"RUNTIME_READY","cases":[]}
+    def save(stage=None):
+        if stage is not None:data["stage"]=stage
+        atomic_json(out/"observation.json",data)
     save()
     if mode=="probe":
-        data["status"]="PROBE_OK";save();api.llama_backend_free();return
+        data["status"]="PROBE_OK";save("PROBE_OK");api.llama_backend_free();return
     model=ctx=batch=None
     try:
         mp=api.model_defaults;cp=api.ctx_defaults
         no_devices=(P*1)()
         mp.devices=C.cast(no_devices,P);mp.n_gpu_layers=0;mp.load_mode=1;mp.use_extra_bufts=False
-        emit("Muse IQ3_M 読込 (mmap / no repack)")
+        save("MODEL_LOAD");emit("Muse IQ3_M 読込 (mmap / no repack)")
         model=api.llama_model_load_from_file(os.fsencode(model_path),mp)
         if not model:raise RuntimeError("model load failed")
         meta=C.create_string_buffer(256)
@@ -359,6 +378,7 @@ def run_worker(folder,model_path,out,mode):
         nlayer=api.llama_model_n_layer(model);nhead=api.llama_model_n_head(model)
         data.update(layers=nlayer,heads=nhead,kv_heads=api.llama_model_n_head_kv(model),
                     swa_layers=api.llama_model_n_layer_swa(model),swa_window=api.llama_model_n_swa(model))
+        save("MODEL_READY")
         if data["architecture"]!="muse-glimmer" or nlayer!=52 or not 1<=nhead<=256:
             raise RuntimeError("unexpected model architecture")
         vocab=api.llama_model_get_vocab(model)
@@ -368,15 +388,17 @@ def run_worker(folder,model_path,out,mode):
         with (out/"attention.csv").open("w",encoding="utf-8",newline="") as f:
             writer=csv.DictWriter(f,fieldnames=FIELDS);writer.writeheader();f.flush()
             obs=Observer(api,writer,f);obs.nlayer=nlayer;obs.nhead=nhead
-            cp.n_ctx=CTX;cp.n_batch=BATCH;cp.n_ubatch=UBATCH;cp.n_threads=THREADS;cp.n_threads_batch=THREADS
+            cp.n_ctx=n_ctx;cp.n_batch=n_batch;cp.n_ubatch=n_ubatch;cp.n_threads=THREADS;cp.n_threads_batch=THREADS
             cp.n_seq_max=1;cp.flash_attn_type=0;cp.offload_kqv=False;cp.op_offload=False
             cp.swa_full=False;cp.no_perf=True;cp.n_outputs_max=1;cp.n_outputs_max_per_seq=1
             cp.cb_eval=C.cast(obs.cb,P)
+            save("CONTEXT_INIT");emit(f"文脈 {n_ctx} / batch {n_batch} / ubatch {n_ubatch} / 8 threads")
             ctx=api.llama_init_from_model(model,cp)
             if not ctx:raise RuntimeError("context init failed")
             data["effective_context"]=dict(n_ctx=api.llama_n_ctx(ctx),n_batch=api.llama_n_batch(ctx),n_ubatch=api.llama_n_ubatch(ctx),threads=api.llama_n_threads(ctx),threads_batch=api.llama_n_threads_batch(ctx))
-            if tuple(data["effective_context"].values())!=(CTX,BATCH,UBATCH,THREADS,THREADS):
+            if tuple(data["effective_context"].values())!=(n_ctx,n_batch,n_ubatch,THREADS,THREADS):
                 raise RuntimeError("effective context/batch/threads differs")
+            save("CONTEXT_READY")
             batch=api.llama_batch_ext_init(ctx)
             if not batch:raise RuntimeError("batch init failed")
             mem=api.llama_get_memory(ctx)
@@ -393,44 +415,49 @@ def run_worker(folder,model_path,out,mode):
             def prefill_last(tokens,case,observe):
                 api.llama_memory_clear(mem,False)
                 obs.active=False;obs.error=None
+                kind="OBS" if observe else "CONTROL"
+                data["prefill_completed"]=0
+                save(kind+"_PREFILL")
                 t0=time.perf_counter()
-                for offset in range(0,len(tokens)-1,BATCH):
-                    chunk=tokens[offset:min(offset+BATCH,len(tokens)-1)]
+                for offset in range(0,len(tokens)-1,n_batch):
+                    chunk=tokens[offset:min(offset+n_batch,len(tokens)-1)]
                     decode(chunk,offset,False)
-                    if offset==0 or (offset//BATCH)%4==3:
-                        emit(f"{case}: prefill {offset+len(chunk)}/{len(tokens)}")
+                    data["prefill_completed"]=offset+len(chunk)
+                    if offset==0 or (offset//n_batch)%4==3 or data["prefill_completed"]==len(tokens)-1:
+                        save();emit(f"{case} {kind}: prefill {data['prefill_completed']}/{len(tokens)}")
                 before=time.perf_counter()-t0
+                save(kind+"_LAST_QUERY")
                 if observe:obs.arm(case,len(tokens),0)
                 t1=time.perf_counter();decode(tokens[-1:],len(tokens)-1,True)
                 if observe:obs.finish()
-                return before,time.perf_counter()-t1,digest_logits(api,ctx,nv)
-            schedule=[("A320",320,"A"),("A2000",2000,"A")] if mode=="pilot" else [("B320",320,"B"),("B2000",2000,"B"),("B4000",4000,"B")]
-            for num,(case,n,var) in enumerate(schedule):
-                tokens=prompt_tokens(api,vocab,n,var)
-                baseline=None
-                if num==0:
-                    emit(case+" callback非採取対照")
-                    _,_,baseline=prefill_last(tokens,case,False)
-                emit(case+" 実Attention観測")
-                before,last,logits=prefill_last(tokens,case,True)
-                item=dict(case=case,input_tokens=n,prefill_seconds=before,last_probe_seconds=last,queries=1)
-                if baseline:
-                    delta=max(abs(a-b) for a,b in zip(baseline[2],logits[2]))
-                    item["observation_parity"]=dict(bitwise=baseline[0]==logits[0],
-                        argmax_same=baseline[1]==logits[1],max_abs_logit_delta=delta)
-                    if not item["observation_parity"]["argmax_same"] or delta>1e-3:
-                        data["cases"].append(item);save();raise RuntimeError("observed/unobserved comparison differs")
-                token=logits[1]
-                for q in (1,2):
-                    if api.llama_vocab_is_eog(vocab,token):
-                        item["early_eog_at_query"]=q;break
-                    obs.arm(case,n+q,q)
-                    decode([token],n+q-1,True);obs.finish()
-                    _,token,_=digest_logits(api,ctx,nv);item["queries"]+=1
-                data["cases"].append(item);data["summary"]=report_rows(obs.rows);save()
-                emit(f"{case}: {item['queries']}回 × {nlayer}層 × {nhead}ヘッド 観測完了")
+                last=time.perf_counter()-t1
+                # Short/medium/long only need the last Attention query. No generation
+                # or Python copy of the logits is needed for this diagnostic.
+                return before,last,digest_logits(api,ctx,nv) if parity else None
+            case=f"{variant}{target}"
+            tokens=prompt_tokens(api,vocab,target,variant)
+            if len(tokens)!=target or len(tokens)>n_ctx:raise RuntimeError("invalid prompt length")
+            data["target_case"]=case;data["target_tokens"]=target
+            emit(case+" 実Attention観測（最後の入力1トークンのみ）")
+            before,last,logits=prefill_last(tokens,case,True)
+            item=dict(case=case,input_tokens=target,prefill_seconds=before,last_probe_seconds=last,queries=1,
+                      logits_parity_requested=parity,logits_parity_completed=False)
+            data["cases"].append(item);data["summary"]=report_rows(obs.rows)
+            data["attention_complete"]=True
+            save("ATTENTION_COMPLETE")
+            emit(f"{case}: {nlayer}層 × {nhead}ヘッド 観測完了")
+            if parity:
+                emit(case+" callback非採取対照（追加工程）")
+                _,_,baseline=prefill_last(tokens,case,False)
+                delta=max(abs(a-b) for a,b in zip(baseline[2],logits[2]))
+                item["observation_parity"]=dict(bitwise=baseline[0]==logits[0],
+                    argmax_same=baseline[1]==logits[1],max_abs_logit_delta=delta)
+                item["logits_parity_completed"]=True
+                save("PARITY_COMPLETE")
+                if not item["observation_parity"]["argmax_same"] or delta>1e-3:
+                    raise RuntimeError("observed/unobserved comparison differs")
             # Do not store logits, generated text, Q/K/V, or raw probability rows.
-            data["status"]="COMPLETE";save()
+            data["status"]="COMPLETE";save("COMPLETE")
     except BaseException as e:
         data["error"]=f"{type(e).__name__}: {e}";save();raise
     finally:
@@ -442,7 +469,7 @@ def run_worker(folder,model_path,out,mode):
 def main():
     ap=argparse.ArgumentParser();ap.add_argument("--self-test",action="store_true")
     ap.add_argument("--runtime",type=Path);ap.add_argument("--model",type=Path);ap.add_argument("--out",type=Path)
-    ap.add_argument("--mode",choices=("probe","pilot","extended"));a=ap.parse_args()
+    ap.add_argument("--mode",choices=tuple(PROFILES));a=ap.parse_args()
     if a.self_test:self_test();return
     if not a.runtime or not a.out or not a.mode or (a.mode!="probe" and not a.model):ap.error("worker arguments missing")
     run_worker(a.runtime,a.model,a.out,a.mode)
