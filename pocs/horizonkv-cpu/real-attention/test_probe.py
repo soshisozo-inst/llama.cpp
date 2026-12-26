@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Offline tests. No model or DLL is required."""
-import csv, ctypes as C, io, math, tempfile, unittest, zipfile
+import csv, ctypes as C, io, json, math, tempfile, unittest, zipfile
+from unittest.mock import patch
 from pathlib import Path
 import observe as o
 import run
@@ -54,13 +55,61 @@ class ProbeTests(unittest.TestCase):
             out=d/"extract";out.mkdir();self.assertEqual(run.extract_cpu(p,out),out/"bin")
             with zipfile.ZipFile(p,"w") as z:z.writestr("../bad",b"bad")
             with self.assertRaises(ValueError):run.extract_cpu(p,out)
+    def test_profiles_and_checkpoint(self):
+        self.assertEqual(o.PROFILES["short"][:4],(512,64,32,320))
+        self.assertEqual(o.PROFILES["medium"][:4],(2048,64,32,2000))
+        self.assertEqual(o.PROFILES["long"][:4],(4096,64,32,4000))
+        self.assertFalse(o.PROFILES["short"][-1])
+        self.assertTrue(o.PROFILES["parity"][-1])
+        self.assertEqual(run.FLOOR,4*run.GIB)
+        self.assertLess(run.POLL_SECONDS,.2)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"observation.json"
+            o.atomic_json(p,{"stage":"MODEL_READY","layers":52})
+            o.atomic_json(p,{"stage":"OBS_LAST_QUERY","layers":52})
+            self.assertEqual(json.loads(p.read_text()),{"stage":"OBS_LAST_QUERY","layers":52})
+            self.assertFalse(p.with_suffix(".json.tmp").exists())
+    def test_worker_model_metadata_persisted_before_context_and_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=Path(d)
+            class FakeModelAPI:
+                model_defaults=o.ModelParams();ctx_defaults=o.ContextParams()
+                devices=[{"name":"CPU","type":0}]
+                def llama_version(self):return b"fixture"
+                def ggml_commit(self):return b"fixture"
+                def llama_model_load_from_file(self,*args):return 1
+                def llama_model_meta_val_str(self,model,key,buf,n):
+                    buf.value=b"muse-glimmer";return len(buf.value)
+                def llama_model_n_layer(self,m):return 52
+                def llama_model_n_head(self,m):return 1
+                def llama_model_n_head_kv(self,m):return 1
+                def llama_model_n_layer_swa(self,m):return 39
+                def llama_model_n_swa(self,m):return 1024
+                def llama_model_get_vocab(self,m):return 1
+                def llama_vocab_n_tokens(self,v):return 100
+                def llama_init_from_model(self,m,cp):
+                    checkpoint=json.loads((out/"observation.json").read_text(encoding="utf-8"))
+                    assert checkpoint["stage"]=="CONTEXT_INIT" and checkpoint["layers"]==52
+                    assert (cp.n_ctx,cp.n_batch,cp.n_ubatch)==(512,64,32)
+                    raise RuntimeError("fixture interrupted during context init")
+                def llama_model_free(self,m):pass
+                def llama_backend_free(self):pass
+            with patch.object(o,"API",return_value=FakeModelAPI()):
+                with self.assertRaisesRegex(RuntimeError,"fixture interrupted"):
+                    o.run_worker(out,out/"fixture.gguf",out,"short")
+            state=json.loads((out/"observation.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"],"INCOMPLETE")
+            self.assertEqual(state["stage"],"CONTEXT_INIT")
+            self.assertEqual(state["layers"],52)
+            self.assertIn("fixture interrupted",state["error"])
     def test_share_only_derived(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);(d/"worker.log").write_text("C:\\Users\\fixture\\secret.gguf\n",encoding="utf-8")
             (d/"observation.json").write_text("{}",encoding="utf-8")
+            (d/"memory.csv").write_text("elapsed,available\n0,15",encoding="utf-8")
             (d/"model.gguf").write_text("never copy",encoding="utf-8")
             p=run.zip_result(d,"STOP",4*run.GIB,1,1,"fixture")
             with zipfile.ZipFile(p) as z:
-                self.assertEqual(set(z.namelist()),{"run.json","observation.json","diagnostic_tail.txt"})
+                self.assertEqual(set(z.namelist()),{"run.json","observation.json","memory.csv","diagnostic_tail.txt"})
                 self.assertNotIn("secret.gguf",z.read("diagnostic_tail.txt").decode())
 if __name__=="__main__":unittest.main(verbosity=2)
