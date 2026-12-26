@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""K16 offline supervisor; never starts/stops WSL, Docker, servers, or installs packages."""
+from __future__ import annotations
+import argparse, ctypes as C, datetime as dt, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, zipfile
+from pathlib import Path
+import observe
+ROOT=Path(__file__).resolve().parent
+GIB=1024**3
+FLOOR=4*GIB
+ARCHIVE="llama-b13604-bin-win-cpu-x64.zip"
+ARCHIVE_SHA="93bcd6979ef190fe4b42358e9bb2fdd2f46a9472ca67c5bf060ec00e883bd51c"
+MODEL="Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf"
+MODEL_SIZE=13354025248
+MODEL_SHA="35f3b01dde6e168d973ce8af4b6a7495acd92c4d05eb116af53f991168e71595"
+
+class Memory(C.Structure):
+    _fields_=[("dwLength",C.c_uint32),("dwMemoryLoad",C.c_uint32)]+[(n,C.c_uint64) for n in
+        ("ullTotalPhys","ullAvailPhys","ullTotalPageFile","ullAvailPageFile","ullTotalVirtual","ullAvailVirtual","ullAvailExtendedVirtual")]
+
+def free_ram():
+    if os.name!="nt":raise RuntimeError("Windowsネイティブの64bit Pythonで実行してください。")
+    m=Memory();m.dwLength=C.sizeof(m)
+    f=C.WinDLL("kernel32",use_last_error=True).GlobalMemoryStatusEx
+    f.argtypes=[C.POINTER(Memory)];f.restype=C.c_int
+    if not f(C.byref(m)):raise OSError("GlobalMemoryStatusEx failed")
+    return m.ullAvailPhys,m.ullTotalPhys
+
+def digest(p):
+    h=hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            b=f.read(8*1024**2)
+            if not b:break
+            h.update(b)
+    return h.hexdigest()
+
+def locate(filename,explicit=None):
+    if explicit:
+        p=Path(explicit).expanduser()
+        if p.is_file() and p.name==filename:return p.resolve()
+        raise ValueError("指定ファイル名・パスを確認してください: "+filename)
+    bases=[Path.home()/"Downloads",ROOT.parent,ROOT.parent.parent]
+    kinds=("","runtime")
+    local=ROOT/"legacy_roots.json"
+    if local.is_file():
+        candidates=json.loads(local.read_text(encoding="utf-8"))
+        if not isinstance(candidates,list) or any(not isinstance(x,str) or not re.fullmatch(r"[A-Za-z0-9_.-]+",x) or x in (".","..") for x in candidates):
+            raise ValueError("legacy_roots.json invalid")
+        kinds=tuple(candidates)+kinds
+    subs=("downloads","models","extra_models","")
+    for base in bases:
+        for kind in kinds:
+            for folder in (base/kind/kind,base/kind,base):
+                for sub in subs:
+                    p=folder/sub/filename
+                    if p.is_file():return p.resolve()
+    s=input(filename+" のフルパス（空欄で中止）> ").strip().strip('"')
+    if not s:raise ValueError("既存ファイルが見つかりません。過去キットの取得済みファイルを指定してください。")
+    return locate(filename,s)
+
+def verify(p,expected,size=None):
+    if not p.is_file() or (size is not None and p.stat().st_size!=size):
+        raise ValueError("ファイルがないかサイズ不一致: "+p.name)
+    print("SHA-256 照合",p.name,flush=True)
+    if digest(p)!=expected:raise ValueError("SHA-256不一致: "+p.name)
+
+def extract_cpu(archive,dest):
+    # Only pinned archive from the previous kit is accepted, extraction is private and fresh.
+    with zipfile.ZipFile(archive) as z:
+        seen=set();total=0
+        for info in z.infolist():
+            name=info.filename
+            parts=Path(name.replace("\\","/")).parts
+            if not parts or any(x in (".","..","/") or ":" in x for x in parts) or name.startswith(("/","\\")):
+                raise ValueError("unsafe archive path")
+            key="/".join(parts).lower()
+            if key in seen:raise ValueError("duplicate archive entry")
+            seen.add(key);total+=info.file_size
+            if total>512*1024**2 or (info.external_attr>>16)&0o170000==0o120000:
+                raise ValueError("unsupported archive entry")
+            target=dest.joinpath(*parts)
+            if not target.resolve().is_relative_to(dest.resolve()):raise ValueError("archive escaped")
+            if info.is_dir():target.mkdir(parents=True,exist_ok=True);continue
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with z.open(info) as src,target.open("xb") as dst:shutil.copyfileobj(src,dst)
+    libs=list(dest.rglob("llama.dll"))
+    if len(libs)!=1:raise ValueError("CPU archive does not expose a unique llama.dll")
+    folder=libs[0].parent
+    for name in ("ggml-base.dll","ggml.dll"):
+        if not (folder/name).is_file():raise ValueError("release DLL missing: "+name)
+    # Prevent an accidental GPU/Vulkan build from being loaded even before the device check.
+    if any(re.search(r"(?:^|[-_])(vulkan|cuda|hip|sycl|metal|opencl|musa|rpc)(?:[-_.]|$)",p.name,re.I)
+           for p in folder.glob("ggml*.dll") if "rpc" not in p.name.lower()):
+        raise ValueError("GPU backend found in CPU distribution")
+    return folder
+
+def zip_result(out,status,minimum,elapsed,exit_code,reason):
+    receipt=dict(status=status,minimum_free_gib=round(minimum/GIB,3),elapsed_seconds=round(elapsed,3),
+                 return_code=exit_code,reason=reason,archive_sha256=ARCHIVE_SHA,model_sha256=MODEL_SHA,
+                 note="no hardware changes; diagnostic-only; partial CSV on STOP/ERROR is not a complete result")
+    (out/"run.json").write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding="utf-8")
+    # Share only derived data; raw engine log (contains local paths) stays local.
+    raw=out/"worker.log"
+    if raw.exists():
+        # bounded last 40 KiB, redact common Windows paths and local home, no prompts/logits dumped
+        with raw.open("rb") as f:
+            f.seek(max(0,raw.stat().st_size-40000));s=f.read().decode("utf-8",errors="replace")
+        s=s.replace(str(Path.home()),"<HOME>").replace(str(ROOT),"<KIT>")
+        s=re.sub(r"[A-Za-z]:[\\/][^\r\n\"<>|]*","<LOCAL_PATH>",s)
+        (out/"diagnostic_tail.txt").write_text(s,encoding="utf-8")
+    dest=out/"HKV_02_share.zip"
+    with zipfile.ZipFile(dest,"w",compression=zipfile.ZIP_DEFLATED) as z:
+        for name in ("run.json","observation.json","attention.csv","diagnostic_tail.txt"):
+            p=out/name
+            if p.is_file():z.write(p,name)
+    return dest
+
+def summarize(out):
+    p=out/"observation.json"
+    if not p.exists():return
+    d=json.loads(p.read_text(encoding="utf-8"))
+    print("観測:",d.get("status"),"層",d.get("layers"),"head",d.get("heads"),"KV head",d.get("kv_heads"),
+          "SWA",d.get("swa_layers"),"window",d.get("swa_window"))
+    if d.get("error"):print("診断エラー:",d["error"])
+    for case in d.get("cases",[]):
+        if "observation_parity" in case:print(case["case"],"観測あり/なしlogits:",case["observation_parity"])
+    for r in d.get("summary",[]):
+        print(f"{r['case']} 入力履歴{r['history']} q{r['query']} {r['mask_class']} "
+              f"{r['layer_count']}層 {r['head_rows']}行 K98 中央/最大={r['k98_median']}/{r['k98_max']} "
+              f"候補適格={r['adaptive_eligible_heads']}/{r['ordered_rows']} "
+              f"全head適格層={r['adaptive_eligible_layers']}")
+
+def run(mode,archive_path=None,model_path=None):
+    if os.name!="nt" or C.sizeof(C.c_void_p)!=8:raise RuntimeError("Windows x64 Python が必要です")
+    archive=locate(ARCHIVE,archive_path);verify(archive,ARCHIVE_SHA)
+    model=None
+    if mode!="probe":
+        model=locate(MODEL,model_path);verify(model,MODEL_SHA,MODEL_SIZE)
+    first,total=free_ram()
+    print(f"Windows認識 {total/GIB:.2f} GiB / 空き {first/GIB:.2f} GiB / 安全停止4 GiB")
+    if first<FLOOR:raise RuntimeError("空き4 GiB未満。開始しません。")
+    if mode!="probe" and first<17*GIB:
+        print("開始前の空きが17GiB未満です。前回のMuse使用量を考慮すると安全停止の可能性があります。")
+        print("不要なアプリを終了すると余裕が増えます。WSL・Dockerはこのキットから変更しません。")
+        if input("安全停止条件付きで試行しますか [Y/N、Enter=N] > ").strip().lower()!="y":return
+    out=ROOT/"results"/dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    out.mkdir(parents=True,exist_ok=False)
+    minimum=first;start=time.perf_counter();status="ERROR";reason="";code=None
+    process=None
+    try:
+        with tempfile.TemporaryDirectory(prefix="hkv02-runtime-",dir=out) as tmp:
+            folder=extract_cpu(archive,Path(tmp))
+            # The pinned archive was SHA-256 verified. Nothing is installed globally.
+            env=os.environ.copy()
+            for key in list(env):
+                if key.startswith(("GGML_","LLAMA_ARG_")):env.pop(key,None)
+            env["PYTHONUTF8"]="1";env["PYTHONUNBUFFERED"]="1"
+            command=[sys.executable,"-u",str(ROOT/"observe.py"),"--mode",mode,"--runtime",str(folder),"--out",str(out)]
+            if model:command+=["--model",str(model)]
+            with (out/"worker.log").open("w",encoding="utf-8",errors="replace") as log:
+                process=subprocess.Popen(command,cwd=str(folder),env=env,stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,text=True,encoding="utf-8",errors="replace",bufsize=1)
+                def consume():
+                    for line in process.stdout:
+                        log.write(line);log.flush()
+                        if line.startswith("HKV_PROGRESS "):print(line[len("HKV_PROGRESS "):].rstrip(),flush=True)
+                thread=threading.Thread(target=consume,daemon=True);thread.start()
+                try:
+                    while process.poll() is None:
+                        cur,_=free_ram();minimum=min(minimum,cur)
+                        if cur<FLOOR:
+                            status="STOP";reason="RAM安全停止";process.kill();break
+                        time.sleep(.2)
+                    code=process.wait(timeout=20)
+                    if status!="STOP":
+                        result=out/"observation.json"
+                        measured=json.loads(result.read_text(encoding="utf-8")).get("status") if result.is_file() else None
+                        status=measured if code==0 and measured in ("COMPLETE","PROBE_OK") else "ERROR"
+                        if status=="ERROR":reason="worker failed; see diagnostic_tail and observation"
+                except KeyboardInterrupt:
+                    status="STOP";reason="ユーザー中断"
+                    if process.poll() is None:process.kill()
+                    code=process.wait(timeout=20)
+                finally:
+                    if process.poll() is None:process.kill();code=process.wait(timeout=20)
+                    thread.join(timeout=10)
+                    if process.stdout:process.stdout.close()
+    except BaseException as e:
+        if process is not None and process.poll() is None:
+            process.kill();code=process.wait(timeout=20)
+        status="STOP" if isinstance(e,KeyboardInterrupt) else "ERROR"
+        reason=f"{type(e).__name__}: {e}"
+    finally:
+        dest=zip_result(out,status,minimum,time.perf_counter()-start,code,reason)
+        try:summarize(out)
+        except Exception as e:print("表示エラー:",e)
+        print(f"結果 {status} / 空き最小 {minimum/GIB:.2f} GiB / {reason}")
+        print("共有用ZIP",dest)
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument("--mode",choices=("probe","pilot","extended"))
+    ap.add_argument("--archive");ap.add_argument("--model");ap.add_argument("--self-test",action="store_true");a=ap.parse_args()
+    if a.self_test:observe.self_test();return
+    if a.mode:run(a.mode,a.archive,a.model);return
+    while True:
+        print("\nHorizonKV CPU 0.2 | 実テンソル / Windows native / オフライン\n"
+              "  1  初回: ランタイム確認・Muse 320 / 2,000トークン（2ケース）\n"
+              "  2  追加: 別の文面 320 / 2,000 / 4,000トークン（3ケース）\n"
+              "  P  b13604 DLL・CPU・ABI確認だけ（モデル不要）\n"
+              "  T  自己テスト（モデル不要）\n  0  終了")
+        cmd=input("番号 [Enter=1] > ").strip().upper() or "1"
+        try:
+            if cmd=="0":return
+            elif cmd=="T":observe.self_test()
+            elif cmd in ("1","2","P"):run({"1":"pilot","2":"extended","P":"probe"}[cmd],a.archive,a.model)
+        except (Exception,KeyboardInterrupt) as e:print("停止:",type(e).__name__,e)
+if __name__=="__main__":main()
