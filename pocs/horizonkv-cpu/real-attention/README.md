@@ -1,46 +1,57 @@
-# HorizonKV CPU experiment 0.2: real Attention concentration
+# HorizonKV CPU experiment 0.2.1: low-memory real Attention diagnostic
 
-This is a **diagnostic**, not HorizonKV integration or a new inference engine.
-It observes the real post-mask softmax tensor in the pinned llama.cpp CPU implementation without writing to any tensor.
-The baseline is b13604, commit eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d.
-This program is specific to that build's Windows x64 ABI. It must not be used with a different DLL version.
+**Read-only diagnostic, not an accelerated inference engine.** Uses the exact pinned llama.cpp b13604 Windows x64 CPU ABI and the existing Muse Glimmer 1.5 30B UD-IQ3_M GGUF. The graph's real masked softmax tensors are observed without changing weights or tensors. No external downloads, installs, services, new DLLs, GPU, OS configuration changes or model conversion.
+
+## Why 0.2.1
+
+The real-model diagnostic first needs a single successful smartly bounded context run. Instead of allocating the 4096-token context and replaying a short prompt twice before capturing any usable data, 0.2.1 runs one context depth per process, cuts batch/ubatch to 64/32, and captures the last input token before any optional repeat. The latest complete metadata and stage are saved atomically. Windows available-memory safety remains at 4 GiB; the polling interval is 50 ms, and a memory timeline includes optional child working set/private memory. Monitoring is sampled, not a hard real-time guarantee. This is expected to reduce KV/compute allocations, but the model weight footprint still dominates; the result may still stop. No automatic fallback or retry.
 
 ## Usage
 
-Requirements: Windows x64, 64-bit CPython (3.10+), the previously acquired official b13604 CPU archive and the already acquired Muse Glimmer 1.5 30B UD-IQ3_M GGUF. No packages, C++ toolchain, internet access or GPU are needed. The launcher validates both SHA-256 digests before use and privately extracts the pinned CPU archive; it does not modify existing installations or start/stop other services.
+64-bit CPython (3.10+) on Windows. The existing pinned CPU release archive and existing GGUF are verified against known SHA-256 digests before use. The archive is privately extracted, not installed globally. Do not invoke the worker directly with different DLLs.
+
+| Menu | Mode | Tokens | Context | Batch / ubatch | Observation |
+|---|---|---:|---:|---|---|
+| 1 | short | 320 | 512 | 64 / 32 | Last input query, once |
+| 2 | medium | 2000 | 2048 | 64 / 32 | Last input query, once |
+| 3 | long | 4000 | 4096 | 64 / 32 | Last input query, once |
+| C | parity | 320 | 512 | 64 / 32 | Observe first, then replay without capture |
+| P | probe | - | - | - | No model load |
+| M | memory | - | - | - | Current Windows available RAM |
+| T | self-test | - | - | - | No model/library |
+
+Run 1 first; after it completes, run 2. Run C if enough RAM is available, and 3 only after 2. Each run launches its own worker and releases it before returning to the menu. The original 0.2 full comparison is preserved in the preceding repository revision. The launcher warns below the recommended startup memory (16.5 GiB short/parity, 17 GiB for longer cases), with explicit opt-in to a monitored trial. Aim for at least 17 GiB if possible. Do not terminate unrelated processes or change WSL/Docker from this kit.
 
 ```powershell
 python run.py --mode probe --archive "C:\path\llama-b13604-bin-win-cpu-x64.zip"
-python run.py --mode pilot --archive "C:\path\llama-b13604-bin-win-cpu-x64.zip" --model "C:\path\Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf"
+python run.py --mode short --archive "C:\path\llama-b13604-bin-win-cpu-x64.zip" --model "C:\path\Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf"
+python run.py --mode medium --archive "C:\path\llama-b13604-bin-win-cpu-x64.zip" --model "C:\path\Muse-Glimmer-1.5-30B-UD-IQ3_M.gguf"
 python test_probe.py
 ```
 
-Use the launcher; do not invoke the ctypes worker directly against unverified DLLs. The probe checks dynamic exports, CPU device enumeration and C API defaults without loading the model. The launcher terminates its own isolated worker on observed Windows available physical memory below 4 GiB or Ctrl+C. It warns if model startup begins below 17 GiB. The 200 ms monitor is not a hard real-time memory guarantee.
+Other diagnostic settings unchanged: 8 CPU threads, mmap, no repack, F16 K/V, SWA full off, no GPU/op/KV offload, Flash Attention **off** to expose softmax. The smaller microbatch and lack of FA make timing non-comparable to the serving engine. Synthetic Japanese input is token-level concatenation, not a serving chat template. 320/2000 use the same template; 4000 uses another. No continuation generation in 0.2.1; no additional observations before the first completes.
 
-Pilot: two synthetic Japanese cases at 320 and 2000 tokens (same template); compare the short case's observed/unobserved logits, then collect the last prompt query and up to two greedy continuation queries per case. Extended: different template at 320, 2000 and 4000 tokens. Raw prompt text is synthetic; tokens are concatenated to an exact length, not the serving chat template. Each prompt uses a cleared memory state. No web requests or external tools; no model outputs are executed.
+## Metrics
 
-Diagnostic conditions: n_ctx=4096, CPU 8 threads, batch=256, ubatch=128, mmap, no repack, F16 K/V, SWA full off, no GPU/op/KV offload, Flash Attention **off**. FA off is required to expose kq_soft_max tensors. Observed execution is intentionally different from a typical fused server path; timings are diagnostic only.
+- Actual mask determines visible keys; exclude padding.
+- All post-softmax heads of all 52 layers at the last input query. Require completed coverage and valid tensor shape/stride/mask.
+- K98/K99 (minimum number of highest-probability keys needed to preserve 98%/99% mass), effective support, exact top-k mass; mask classes all-history/windowed describe observed mask, not architecture labels.
+- Compare recent 512 + first 4 + exact cold top-K (32/64/128/256 plus offsets -1..4), only for a fresh unshifted single-sequence history with verified contiguous support. If retained mass >=98% and at most half the keys are kept, mark oracle eligibility. This is an oracle over the full actual weights, not a deployable candidate selector, speed estimate or proof of output precision. A 320-token history cannot save keys when using a 512-token mandatory recent window.
+- For 0.2.1, logits replay is optional (C) and not silently claimed for observation-only runs. A successful oracle result still requires actual Q/K/V candidate recall, V-vector errors, fused CPU kernel timings and business accuracy tests before integration.
 
-## Measurements and decision
+## Result
 
-- Positions are read from the actual mask, not inferred from tensor extent (padding is explicitly excluded).
-- All real post-softmax query heads of all 52 layers are observed at each single-token query; stop if coverage or tensor ABI/shape validation fails. No raw Q/K/V, logits, tokens or full probability vectors are stored.
-- Report K98/K99 (minimum number of highest-probability valid positions needed for 98%/99% mass), effective support, exact top-k mass, and observed mask support per head. Mask classes are observed support (all history vs windowed), not architecture layer labels.
-- With a fresh, unshifted, single sequence and a verified contiguous prefix of visible slots, compare the recent 512 + first 4 + exact cold top-K (K=32,64,128,256, neighbor offsets -1..4) selection. Do not interpret slot order for masked/wrapped windows.
-- The oracle screen accepts a candidate only when retained mass >=0.98 and kept slots <=50% of valid history. Count eligible heads and layers (all heads eligible), and report eligible head fraction/retained ratio; no speedup claim, index cost, real candidate retrieval or V/output error is measured. Oracle uses all weights, so it cannot be a runtime optimization by itself. No threshold change to make the old synthetic test pass.
-- 320 tokens is the workload-sized reference; recent-512 alone covers it. If most real long-context layers/heads cannot pass the oracle screen, fixed sparse Attention is not worth integrating at those lengths. If promising, next capture actual Q/K/V on a bounded subset to study approximate candidate recall, V-vector errors, and real CPU kernel timings against optimized exact Attention. Separately pass model-output and task-accuracy tests before deployment.
+`results/<timestamp>/HKV_021_share.zip` includes derived CSV/JSON, the sampled memory timeline, a bounded redacted log tail and run status. Raw logs stay local. No raw probabilities, K/V/Q, generated text, logits or model files are copied. Stopped or errored runs are not complete. If optional parity is interrupted after a completed Attention observation, the JSON separately records completed observation and incomplete parity. Review before sharing. Memory telemetry blanks mean the optional child-statistics API was unavailable; Windows host available memory is required for the safety monitor.
 
-The share archive contains derived CSV/JSON, run status and a bounded redacted diagnostic tail; raw logs remain local. Review before sharing. Partial rows from STOP/ERROR are not complete observations. The observer does not send network traffic.
+## Validation
 
-## Validation status
+Pinned x86-64 layout/offsets were verified against the public C headers in 0.2. The DLL/CPU/ABI probe succeeded on Windows and model prefill reached the capture stage, but the 0.2 run was stopped on RAM pressure before complete observation. The 0.2.1 offline tests validate synthetic probability metrics, mock callback/stride reads, safe archive processing, profile limits and atomic progress checkpointing. Native 0.2.1 model execution and peak memory savings are **not yet verified**. The code is not a new binary or an inference engine change.
 
-The x86-64 layout/offsets were checked against the pinned public C headers using GCC. Pure-metric, callback/stride, archive safety and share-archive tests passed in the development Linux environment. The original Windows b13604 DLL, actual model and real callback execution were not available there; the native probe and model run on the target machine are still required. This limitation is intentional: no unverified custom binary is distributed.
-
-Relevant pinned source:
+Pinned source:
 - [llama.h](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/include/llama.h)
 - [ggml.h](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/ggml/include/ggml.h)
-- [Muse Glimmer model graph](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/src/models/muse-glimmer.cpp)
+- [Muse Glimmer graph](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/src/models/muse-glimmer.cpp)
 - [Attention graph](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/src/llama-graph.cpp)
-- [Scheduler callback contract](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/ggml/include/ggml-backend.h)
+- [Scheduler API](https://github.com/ggml-org/llama.cpp/blob/eab7ba7ffcc21ecc0ec05004cf14c7ebdfc3cb2d/ggml/include/ggml-backend.h)
 
 No upstream submission implied.
